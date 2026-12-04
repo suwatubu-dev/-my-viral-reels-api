@@ -3,7 +3,8 @@ import gc
 import uuid
 import shutil
 import subprocess
-from urllib.parse import urljoin
+from urllib.parse import urljoin, quote_plus
+import xml.etree.ElementTree as ET
 import requests
 import edge_tts
 from bs4 import BeautifulSoup
@@ -68,54 +69,107 @@ def is_blocked_url(url: str) -> bool:
     )
 
 
-def extract_images_from_news(article_url: str) -> list:
-    """ตามลิงก์ข่าวไปยังเว็บต้นทาง และดึงรูปหลัก/รูปในเนื้อหาข่าว"""
+def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
+    """ดึงรูปหลัก (og:image / twitter:image) และรูปในเนื้อหาจากหน้าข่าว"""
     found_urls = []
-    if not article_url:
+    if not page_url:
         return found_urls
     try:
         res = requests.get(
-            article_url, headers=BROWSER_HEADERS, timeout=12, allow_redirects=True
+            page_url, headers=BROWSER_HEADERS, timeout=10, allow_redirects=True
         )
-        if res.status_code == 200:
-            final_url = res.url or article_url
-            soup = BeautifulSoup(res.text, "html.parser")
+        if res.status_code != 200:
+            return found_urls
 
-            # ลบส่วนที่ไม่ใช่เนื้อหาหลักออกก่อน
-            for tag in soup(["script", "style", "footer", "aside", "nav"]):
-                tag.decompose()
+        final_url = res.url or page_url
+        if "news.google.com" in final_url:
+            return found_urls
 
-            # 1. ดึงรูปปกหลัก (og:image / twitter:image)
-            for meta in soup.find_all("meta"):
-                prop = (meta.get("property") or meta.get("name") or "").lower()
-                if prop in ("og:image", "og:image:url", "twitter:image", "twitter:image:src"):
-                    content = (meta.get("content") or "").strip()
-                    full_url = urljoin(final_url, content)
-                    if full_url.startswith("http") and not is_blocked_url(full_url):
-                        if full_url not in found_urls:
-                            found_urls.append(full_url)
+        soup = BeautifulSoup(res.text, "html.parser")
 
-            # 2. ดึงรูปในเนื้อหาข่าว (เน้นใน <article> หากมี)
-            container = soup.find("article") or soup
-            for img in container.find_all("img"):
-                src = (
-                    img.get("data-src")
-                    or img.get("data-original")
-                    or img.get("data-lazy-src")
-                    or img.get("src")
-                    or ""
-                ).strip()
-                if not src:
-                    continue
-                full_url = urljoin(final_url, src)
-                if full_url.startswith("http") and not is_blocked_url(full_url):
-                    if full_url not in found_urls:
-                        found_urls.append(full_url)
-                if len(found_urls) >= 4:
-                    break
+        # 1. ดึงรูปปกหลัก / รูปโซเชียล
+        for meta in soup.find_all("meta"):
+            prop = (meta.get("property") or meta.get("name") or "").lower()
+            if prop in ("og:image", "og:image:url", "twitter:image", "twitter:image:src"):
+                content = (meta.get("content") or "").strip()
+                full_url = urljoin(final_url, content)
+                if (
+                    full_url.startswith("http")
+                    and not is_blocked_url(full_url)
+                    and full_url not in found_urls
+                ):
+                    found_urls.append(full_url)
+                    if len(found_urls) >= max_images:
+                        return found_urls
+
+        # ลบส่วนที่ไม่ใช่เนื้อหาหลักออกก่อนสแกน <img>
+        for tag in soup(["script", "style", "footer", "aside", "nav"]):
+            tag.decompose()
+
+        # 2. ดึงรูปในเนื้อหาข่าว (เน้นใน <article> หากมี)
+        container = soup.find("article") or soup
+        for img in container.find_all("img"):
+            src = (
+                img.get("data-src")
+                or img.get("data-original")
+                or img.get("data-lazy-src")
+                or img.get("src")
+                or ""
+            ).strip()
+            if not src:
+                continue
+            full_url = urljoin(final_url, src)
+            if (
+                full_url.startswith("http")
+                and not is_blocked_url(full_url)
+                and full_url not in found_urls
+            ):
+                found_urls.append(full_url)
+            if len(found_urls) >= max_images:
+                break
     except Exception:
         pass
     return found_urls
+
+
+def extract_images_from_news(article_url: str) -> list:
+    """ตามลิงก์ข่าวไปยังเว็บต้นทาง และดึงรูปหลัก/รูปในเนื้อหาข่าว"""
+    return extract_images_from_page(article_url, max_images=4)
+
+
+def search_related_news_images(topic: str, max_images: int = 4) -> list:
+    """ค้นหาข่าวเดียวกันจากเว็บข่าวอื่นผ่าน Google News RSS แล้วดึงรูปหลัก"""
+    extra_urls = []
+    if not topic or max_images <= 0:
+        return extra_urls
+
+    try:
+        query = quote_plus(topic.strip())
+        rss_url = f"https://news.google.com/rss/search?q={query}&hl=th&gl=TH&ceid=TH:th"
+        res = requests.get(rss_url, headers=BROWSER_HEADERS, timeout=10)
+        if res.status_code != 200:
+            return extra_urls
+
+        root = ET.fromstring(res.text)
+        items = root.findall(".//item")[:6]
+
+        for item in items:
+            link_el = item.find("link")
+            if link_el is None or not link_el.text:
+                continue
+
+            news_link = link_el.text.strip()
+            page_imgs = extract_images_from_page(news_link, max_images=1)
+            for img_url in page_imgs:
+                if img_url not in extra_urls:
+                    extra_urls.append(img_url)
+
+            if len(extra_urls) >= max_images:
+                break
+    except Exception:
+        pass
+
+    return extra_urls
 
 
 def download_image_bytes(img_url: str, referer_url: str = "") -> bytes | None:
@@ -222,6 +276,34 @@ def save_and_fit_image(
     gc.collect()
 
 
+def build_zoompan_filter(scene_idx: int) -> str:
+    """สร้างเอฟเฟกต์เคลื่อนไหวต่างกันในแต่ละฉาก แม้ใช้รูปเดียวกัน"""
+    if scene_idx == 1:
+        return (
+            "zoompan=z='min(zoom+0.0008,1.08)':"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            "d=1500:s=720x1280:fps=15"
+        )
+    if scene_idx == 2:
+        return (
+            "zoompan=z='if(lte(zoom,1.0),1.08,max(zoom-0.0008,1.0))':"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            "d=1500:s=720x1280:fps=15"
+        )
+    if scene_idx == 3:
+        return (
+            "zoompan=z='1.05':"
+            "x='(iw-iw/zoom)*0.5 + ((iw-iw/zoom)*0.25)*sin(on/35)':"
+            "y='ih/2-(ih/zoom/2)':"
+            "d=1500:s=720x1280:fps=15"
+        )
+    return (
+        "zoompan=z='min(zoom+0.001,1.10)':"
+        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        "d=1500:s=720x1280:fps=15"
+    )
+
+
 def cleanup_dir(path: str):
     if os.path.exists(path):
         shutil.rmtree(path, ignore_errors=True)
@@ -238,7 +320,17 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
     temp_dir = f"/tmp/{job_id}"
     os.makedirs(temp_dir, exist_ok=True)
 
+    # 1. ดึงรูปจากลิงก์ข่าวต้นทางก่อน
     scraped_images = extract_images_from_news(req.article_url)
+
+    # 2. หากรูปจากข่าวต้นทางมีไม่ถึง 4 รูป ให้ค้นหาข่าวเดียวกันจากเว็บอื่นมาเติม
+    if len(scraped_images) < 4:
+        extra_images = search_related_news_images(
+            req.topic, max_images=4 - len(scraped_images)
+        )
+        for img_u in extra_images:
+            if img_u not in scraped_images:
+                scraped_images.append(img_u)
 
     scenes = [
         (req.scene1_text, req.scene1_prompt, req.scene1_image_url),
@@ -270,11 +362,13 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
             await generate_tts(text, audio_path, req.voice, req.rate)
             save_and_fit_image(ordered_candidates, req.article_url, prompt, image_path)
 
+            zp_filter = build_zoompan_filter(idx)
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-loop", "1", "-framerate", "15", "-i", image_path,
+                "-i", image_path,
                 "-i", audio_path,
-                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                "-vf", zp_filter,
+                "-c:v", "libx264", "-preset", "ultrafast",
                 "-c:a", "aac", "-b:a", "96k",
                 "-pix_fmt", "yuv420p",
                 "-shortest",
