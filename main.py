@@ -6,17 +6,19 @@ import shutil
 import subprocess
 import requests
 import edge_tts
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw
 
-app = FastAPI(title="Viral Reels 4-Scene Low-RAM Generator")
+app = FastAPI(title="Viral Reels News Image Extractor")
 
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "58982909-57ea983ca91fc47891679228e").strip()
 
 class MultiSceneRequest(BaseModel):
     topic: str = "สรุปข่าวไวรัล"
+    article_url: str = ""
     scene1_text: str
     scene1_prompt: str
     scene2_text: str
@@ -32,33 +34,72 @@ async def generate_tts(text: str, output_path: str, voice: str, rate: str):
     communicate = edge_tts.Communicate(text, voice, rate=rate)
     await communicate.save(output_path)
 
-def download_and_fit_image(prompt: str, output_path: str):
+def extract_images_from_news(article_url: str) -> list:
+    """ตามลิงก์ Google News ไปยังเว็บข่าวจริง และดึง URL รูปภาพปก/รูปในข่าว"""
+    found_urls = []
+    if not article_url:
+        return found_urls
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        }
+        # ตาม Redirect ของ Google News ไปยังเว็บต้นทาง
+        res = requests.get(article_url, headers=headers, timeout=12, allow_redirects=True)
+        if res.status_code == 200:
+            soup = BeautifulSoup(res.text, "html.parser")
+            
+            # 1. ดึงรูปปกหลัก (og:image)
+            og_img = soup.find("meta", property="og:image")
+            if og_img and og_img.get("content"):
+                found_urls.append(og_img["content"])
+                
+            # 2. ดึงรูปภาพประกอบอื่นๆ ในหน้าข่าว (กรองเอาเฉพาะรูปขนาดใหญ่ ไม่เอาไอคอน)
+            for img in soup.find_all("img"):
+                src = img.get("src") or img.get("data-src") or ""
+                if src.startswith("http") and any(ext in src.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]):
+                    if not any(bad in src.lower() for bad in ["logo", "icon", "avatar", "banner", "ads", "1x1"]):
+                        if src not in found_urls:
+                            found_urls.append(src)
+                if len(found_urls) >= 4:
+                    break
+    except Exception:
+        pass
+    return found_urls
+
+def save_and_fit_image(img_url: str, fallback_prompt: str, output_path: str):
     raw_path = output_path + "_raw.jpg"
     downloaded = False
+    headers = {"User-Agent": "Mozilla/5.0"}
 
-    if PIXABAY_API_KEY:
-        keywords = prompt.strip() or "news media"
+    # 1. ลองโหลดรูปจริงจากเว็บข่าวก่อน
+    if img_url:
+        try:
+            r = requests.get(img_url, headers=headers, timeout=12)
+            if r.status_code == 200 and len(r.content) > 5000:
+                with open(raw_path, "wb") as f:
+                    f.write(r.content)
+                downloaded = True
+        except Exception:
+            pass
+
+    # 2. ถ้าโหลดรูปข่าวไม่ได้ ให้ใช้ Pixabay สำรอง
+    if not downloaded and PIXABAY_API_KEY:
+        keywords = fallback_prompt.strip() or "news media"
         try:
             api_endpoint = "https://pixabay.com" + "/api/"
-            params = {
-                "key": PIXABAY_API_KEY,
-                "q": keywords,
-                "image_type": "photo",
-                "per_page": 5
-            }
+            params = {"key": PIXABAY_API_KEY, "q": keywords, "image_type": "photo", "order": "popular", "per_page": 3}
             res = requests.get(api_endpoint, params=params, timeout=10)
-            if res.status_code == 200:
-                hits = res.json().get("hits", [])
-                if hits:
-                    chosen = random.choice(hits)
-                    img_url = chosen.get("webformatURL") or chosen.get("largeImageURL")
-                    img_data = requests.get(img_url, timeout=15).content
+            if res.status_code == 200 and res.json().get("hits"):
+                p_url = res.json()["hits"][0].get("webformatURL")
+                r = requests.get(p_url, timeout=12)
+                if r.status_code == 200:
                     with open(raw_path, "wb") as f:
-                        f.write(img_data)
+                        f.write(r.content)
                     downloaded = True
         except Exception:
             pass
 
+    # 3. ครอปภาพให้พอดีแนวตั้ง 720x1280
     if downloaded and os.path.exists(raw_path):
         try:
             with Image.open(raw_path) as img:
@@ -70,19 +111,17 @@ def download_and_fit_image(prompt: str, output_path: str):
                 left = (img.width - target_w) // 2
                 top = (img.height - target_h) // 2
                 img = img.crop((left, top, left + target_w, top + target_h))
-                img.save(output_path, "JPEG", quality=80)
+                img.save(output_path, "JPEG", quality=85)
+                return
+        except Exception:
+            pass
         finally:
             if os.path.exists(raw_path):
                 os.remove(raw_path)
-    else:
-        img = Image.new("RGB", (720, 1280), color=(18, 25, 45))
-        draw = ImageDraw.Draw(img)
-        for y in range(0, 1280, 4):
-            r = int(18 + (y / 1280) * 30)
-            g = int(25 + (y / 1280) * 40)
-            b = int(45 + (y / 1280) * 75)
-            draw.rectangle([(0, y), (720, y + 4)], fill=(r, g, b))
-        img.save(output_path, "JPEG", quality=80)
+
+    # 4. ภาพพื้นหลังสำรองขั้นสุดท้าย
+    img = Image.new("RGB", (720, 1280), color=(18, 25, 45))
+    img.save(output_path, "JPEG", quality=80)
     gc.collect()
 
 def cleanup_dir(path: str):
@@ -91,13 +130,16 @@ def cleanup_dir(path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "viral-reels-low-ram-v2"}
+    return {"status": "ok", "service": "viral-reels-news-scraper"}
 
 @app.post("/v1/video/multiscene")
 async def create_multiscene_video(req: MultiSceneRequest, background_tasks: BackgroundTasks):
     job_id = str(uuid.uuid4())
     temp_dir = f"/tmp/{job_id}"
     os.makedirs(temp_dir, exist_ok=True)
+
+    # ดึงลิสต์รูปภาพจริงจากเว็บข่าวต้นทาง
+    news_images = extract_images_from_news(req.article_url)
 
     scenes = [
         (req.scene1_text, req.scene1_prompt),
@@ -116,8 +158,13 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
             image_path = os.path.join(temp_dir, f"scene_{idx}.jpg")
             seg_path = os.path.join(temp_dir, f"seg_{idx}.mp4")
 
+            # เลือกรูปจากข่าวตามลำดับฉาก (ถ้ามีรูปเดียวให้ใช้รูปปกซ้ำได้)
+            target_img_url = ""
+            if news_images:
+                target_img_url = news_images[(idx - 1) % len(news_images)]
+
             await generate_tts(text, audio_path, req.voice, req.rate)
-            download_and_fit_image(prompt, image_path)
+            save_and_fit_image(target_img_url, prompt, image_path)
 
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
@@ -132,11 +179,8 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             segment_files.append(seg_path)
 
-            # ลบไฟล์ต้นฉบับของฉากนี้ทันทีเพื่อคืนหน่วยความจำ
-            if os.path.exists(image_path):
-                os.remove(image_path)
-            if os.path.exists(audio_path):
-                os.remove(audio_path)
+            if os.path.exists(image_path): os.remove(image_path)
+            if os.path.exists(audio_path): os.remove(audio_path)
             gc.collect()
 
         if not segment_files:
@@ -156,7 +200,6 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
         ]
         subprocess.run(concat_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # ลบโฟลเดอร์ชั่วคราวอัตโนมัติหลังจากส่งไฟล์วิดีโอเสร็จ
         background_tasks.add_task(cleanup_dir, temp_dir)
 
         return FileResponse(
