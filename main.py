@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from PIL import Image
+from PIL import Image, ImageFilter, ImageEnhance
 
 app = FastAPI(title="Viral Reels News Image Extractor")
 
@@ -134,6 +134,42 @@ def download_image_bytes(img_url: str, referer_url: str = "") -> bytes | None:
     return None
 
 
+def fit_blurred_vertical(
+    img: Image.Image, target_w: int = 720, target_h: int = 1280
+) -> Image.Image:
+    """สร้างภาพแนวตั้ง target_w x target_h โดยใช้พื้นหลังเบลอและวางภาพเต็มสัดส่วนตรงกลาง"""
+    base_rgb = img.convert("RGB")
+
+    # 1. พื้นหลังแบบขยายเต็มเฟรม + เบลอ + ลดความสว่างเล็กน้อย
+    bg_ratio = max(target_w / base_rgb.width, target_h / base_rgb.height)
+    bg_size = (
+        max(1, int(base_rgb.width * bg_ratio)),
+        max(1, int(base_rgb.height * bg_ratio)),
+    )
+    bg = base_rgb.resize(bg_size, Image.Resampling.LANCZOS)
+    bg_left = max(0, (bg.width - target_w) // 2)
+    bg_top = max(0, (bg.height - target_h) // 2)
+    bg = bg.crop((bg_left, bg_top, bg_left + target_w, bg_top + target_h))
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=28))
+    bg = ImageEnhance.Brightness(bg).enhance(0.65)
+
+    # 2. ภาพข่าวหลักแบบรักษาสัดส่วนเดิมทั้งหมด (ไม่ครอปขอบ)
+    fg = base_rgb.copy()
+    fg_ratio = min(target_w / fg.width, target_h / fg.height)
+    fg_size = (
+        max(1, int(fg.width * fg_ratio)),
+        max(1, int(fg.height * fg_ratio)),
+    )
+    fg = fg.resize(fg_size, Image.Resampling.LANCZOS)
+
+    # 3. วางภาพหลักกึ่งกลางเฟรม
+    paste_x = (target_w - fg.width) // 2
+    paste_y = (target_h - fg.height) // 2
+    bg.paste(fg, (paste_x, paste_y))
+
+    return bg
+
+
 def save_and_fit_image(
     candidate_urls: list, referer_url: str, fallback_prompt: str, output_path: str
 ):
@@ -165,21 +201,14 @@ def save_and_fit_image(
         except Exception:
             pass
 
-    # 3. ครอปภาพให้พอดีแนวตั้ง 720x1280
+    # 3. จัดวางภาพแบบพื้นหลังเบลอ + ภาพเต็มสัดส่วนตรงกลาง (720x1280)
     if img_bytes:
         try:
             with open(raw_path, "wb") as f:
                 f.write(img_bytes)
             with Image.open(raw_path) as img:
-                img = img.convert("RGB")
-                target_w, target_h = 720, 1280
-                ratio = max(target_w / img.width, target_h / img.height)
-                new_size = (int(img.width * ratio), int(img.height * ratio))
-                img = img.resize(new_size, Image.Resampling.BILINEAR)
-                left = (img.width - target_w) // 2
-                top = (img.height - target_h) // 2
-                img = img.crop((left, top, left + target_w, top + target_h))
-                img.save(output_path, "JPEG", quality=85)
+                final_img = fit_blurred_vertical(img, target_w=720, target_h=1280)
+                final_img.save(output_path, "JPEG", quality=88)
                 return
         except Exception:
             pass
@@ -228,7 +257,6 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
             image_path = os.path.join(temp_dir, f"scene_{idx}.jpg")
             seg_path = os.path.join(temp_dir, f"seg_{idx}.mp4")
 
-            # เรียงลำดับความสำคัญของรูปในแต่ละฉาก: รูปเฉพาะฉาก -> รูปที่ scrape ได้ตามลำดับ -> รูปหลักของข่าว -> รูปที่ scrape ได้อื่นๆ
             ordered_candidates = []
             for u in [
                 scene_img_url,
