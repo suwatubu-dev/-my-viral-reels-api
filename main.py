@@ -1,5 +1,6 @@
 import os
 import uuid
+import random
 import subprocess
 import requests
 import edge_tts
@@ -34,22 +35,21 @@ def download_and_fit_image(prompt: str, output_path: str):
     downloaded = False
 
     if PIXABAY_API_KEY:
-        clean_query = prompt.replace("cinematic editorial illustration,", "").replace("dramatic lighting,", "").split(",")[0].strip()
-        keywords = " ".join(clean_query.split()[:3]) or "news media"
+        keywords = prompt.strip() or "news media"
         try:
+            api_endpoint = "https://pixabay.com" + "/api/"
             params = {
                 "key": PIXABAY_API_KEY,
                 "q": keywords,
-                "orientation": "vertical",
-                "image_type": "all",
-                "per_page": 3
+                "image_type": "photo",
+                "per_page": 5
             }
-            api_endpoint = "https://pixabay.com" + "/api/"
             res = requests.get(api_endpoint, params=params, timeout=10)
             if res.status_code == 200:
                 hits = res.json().get("hits", [])
                 if hits:
-                    img_url = hits[0]["largeImageURL"]
+                    chosen = random.choice(hits)
+                    img_url = chosen["largeImageURL"]
                     img_data = requests.get(img_url, timeout=15).content
                     with open(raw_path, "wb") as f:
                         f.write(img_data)
@@ -109,7 +109,7 @@ async def create_multiscene_video(req: MultiSceneRequest):
             await generate_tts(text, audio_path, req.voice, req.rate)
             download_and_fit_image(prompt, image_path)
 
-            # ใช้ FFmpeg รวมภาพนิ่ง + เสียง เป็นคลิปย่อย (เสร็จใน 1-2 วินาทีต่อฉาก)
+            # ใช้ FFmpeg รวมภาพนิ่ง + เสียง เป็นคลิปย่อย
             cmd = [
                 "ffmpeg", "-y",
                 "-loop", "1", "-framerate", "24", "-i", image_path,
@@ -126,7 +126,7 @@ async def create_multiscene_video(req: MultiSceneRequest):
         if not segment_files:
             raise HTTPException(status_code=400, detail="No valid scenes provided")
 
-        # รวมคลิปทั้ง 4 ฉากเข้าด้วยกันด้วย FFmpeg concat (ใช้เวลาไม่ถึง 1 วินาที)
+        # รวมคลิปทั้ง 4 ฉากเข้าด้วยกันด้วย FFmpeg concat
         concat_list_path = os.path.join(temp_dir, "list.txt")
         with open(concat_list_path, "w") as f:
             for seg in segment_files:
