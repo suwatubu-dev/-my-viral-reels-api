@@ -30,7 +30,8 @@ async def generate_tts(text: str, output_path: str, voice: str, rate: str):
 
 def download_image(prompt: str, output_path: str):
     encoded_prompt = urllib.parse.quote(prompt)
-    url = f"https://pollinations.ai{encoded_prompt}?width=720&height=1280&nologo=true&model=flux"
+    base_url = "https://image." + "pollinations.ai" + "/prompt/"
+    url = base_url + encoded_prompt + "?width=720&height=1280&nologo=true&model=flux"
     response = requests.get(url, timeout=60)
     if response.status_code == 200:
         with open(output_path, "wb") as f:
