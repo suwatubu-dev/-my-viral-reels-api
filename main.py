@@ -1,15 +1,17 @@
 import os
 import uuid
 import asyncio
-import urllib.parse
 import requests
 import edge_tts
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from PIL import Image, ImageDraw
 from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
 
 app = FastAPI(title="Viral Reels 4-Scene Video Generator")
+
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "58982909-57ea983ca91fc47891679228e")
 
 class MultiSceneRequest(BaseModel):
     topic: str = "สรุปข่าวไวรัล"
@@ -29,19 +31,43 @@ async def generate_tts(text: str, output_path: str, voice: str, rate: str):
     await communicate.save(output_path)
 
 def download_image(prompt: str, output_path: str):
-    encoded_prompt = urllib.parse.quote(prompt)
-    base_url = "https://image." + "pollinations.ai" + "/prompt/"
-    url = base_url + encoded_prompt + "?width=720&height=1280&nologo=true&model=flux"
-    response = requests.get(url, timeout=60)
-    if response.status_code == 200:
-        with open(output_path, "wb") as f:
-            f.write(response.content)
-    else:
-        raise Exception(f"Failed to generate image: {response.status_code}")
+    # คัดเอาคีย์เวิร์ดภาษาอังกฤษ 3-4 คำแรกไปค้นหาภาพแนวตั้งใน Pixabay
+    clean_query = prompt.replace("cinematic editorial illustration,", "").replace("dramatic lighting,", "").split(",")[0].strip()
+    keywords = " ".join(clean_query.split()[:4]) or "news social media"
+
+    try:
+        params = {
+            "key": PIXABAY_API_KEY,
+            "q": keywords,
+            "orientation": "vertical",
+            "image_type": "all",
+            "per_page": 3
+        }
+        res = requests.get("https://pixabay.com", params=params, timeout=15)
+        if res.status_code == 200:
+            hits = res.json().get("hits", [])
+            if hits:
+                img_url = hits[0]["largeImageURL"]
+                img_data = requests.get(img_url, timeout=30).content
+                with open(output_path, "wb") as f:
+                    f.write(img_data)
+                return
+    except Exception:
+        pass
+
+    # ระบบสำรอง: หากค้นหาคีย์เวิร์ดไม่เจอ ให้สร้างภาพพื้นหลังกราเดียนต์แนวตั้ง (กัน Error 100%)
+    img = Image.new("RGB", (720, 1280), color=(18, 25, 45))
+    draw = ImageDraw.Draw(img)
+    for y in range(1280):
+        r = int(18 + (y / 1280) * 30)
+        g = int(25 + (y / 1280) * 40)
+        b = int(45 + (y / 1280) * 75)
+        draw.line([(0, y), (720, y)], fill=(r, g, b))
+    img.save(output_path, "JPEG")
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "viral-reels-4scene-v1"}
+    return {"status": "ok", "service": "viral-reels-4scene-pixabay"}
 
 @app.post("/v1/video/multiscene")
 async def create_multiscene_video(req: MultiSceneRequest):
