@@ -312,3 +312,89 @@ async def create_multiscene_video(req: MultiSceneRequest, background_tasks: Back
     for u in [
         req.scene1_image_url,
         req.scene2_image_url,
+req.scene3_image_url,
+req.scene4_image_url,
+req.news_image_url,
+]:
+if u and u.startswith("http") and u not in pool_urls:
+pool_urls.append(u)
+if len(pool_urls) < 4 and req.article_url:
+for u in extract_images_from_page(req.article_url, max_images=4):
+if u not in pool_urls:
+pool_urls.append(u)
+if len(pool_urls) < 4 and req.topic:
+for u in search_related_news_images(req.topic, max_images=4 - len(pool_urls)):
+if u not in pool_urls:
+pool_urls.append(u)
+is_single_image = len(pool_urls) == 1
+scenes = [
+(req.scene1_text, req.scene1_image_url, req.scene1_prompt),
+(req.scene2_text, req.scene2_image_url, req.scene2_prompt),
+(req.scene3_text, req.scene3_image_url, req.scene3_prompt),
+(req.scene4_text, req.scene4_image_url, req.scene4_prompt),
+]
+segment_files = []
+try:
+for idx, (text, scene_url, prompt) in enumerate(scenes, start=1):
+if not text.strip():
+continue
+audio_path = os.path.join(temp_dir, f"scene_{idx}.mp3")
+image_path = os.path.join(temp_dir, f"scene_{idx}.jpg")
+seg_path = os.path.join(temp_dir, f"seg_{idx}.mp4")
+candidates = []
+if scene_url and scene_url.startswith("http"):
+candidates.append(scene_url)
+if pool_urls:
+candidates.append(pool_urls[(idx - 1) % len(pool_urls)])
+for u in pool_urls:
+if u not in candidates:
+candidates.append(u)
+await generate_tts(text, audio_path, req.voice, req.rate)
+save_and_fit_image(
+candidate_urls=candidates,
+referer_url=req.article_url,
+fallback_prompt=prompt,
+output_path=image_path,
+scene_idx=idx,
+is_single_image=is_single_image,
+)
+cmd = [
+"ffmpeg", "-y", "-threads", "1",
+"-loop", "1", "-framerate", "15", "-i", image_path,
+"-i", audio_path,
+"-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+"-c:a", "aac", "-b:a", "96k",
+"-pix_fmt", "yuv420p",
+"-shortest",
+seg_path,
+]
+subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+segment_files.append(seg_path)
+if os.path.exists(image_path):
+os.remove(image_path)
+if os.path.exists(audio_path):
+os.remove(audio_path)
+gc.collect()
+if not segment_files:
+raise HTTPException(status_code=400, detail="No valid scenes provided")
+concat_list_path = os.path.join(temp_dir, "list.txt")
+with open(concat_list_path, "w") as f:
+for seg in segment_files:
+f.write(f"file '{seg}'\n")
+output_video_path = os.path.join(temp_dir, "final_reels.mp4")
+concat_cmd = [
+"ffmpeg", "-y", "-threads", "1",
+"-f", "concat", "-safe", "0", "-i", concat_list_path,
+"-c", "copy",
+output_video_path,
+]
+subprocess.run(concat_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+background_tasks.add_task(cleanup_dir, temp_dir)
+return FileResponse(
+output_video_path,
+media_type="video/mp4",
+filename=f"reels_{job_id[:8]}.mp4",
+)
+except Exception as e:
+cleanup_dir(temp_dir)
+raise HTTPException(status_code=500, detail=str(e))
