@@ -3,7 +3,7 @@ import gc
 import uuid
 import shutil
 import subprocess
-from urllib.parse import urljoin, quote_plus
+from urllib.parse import urljoin, quote_plus, urlparse, parse_qs
 import xml.etree.ElementTree as ET
 import requests
 import edge_tts
@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from PIL import Image, ImageFilter, ImageEnhance
+from PIL import Image, ImageFilter, ImageEnhance, ImageDraw
 
 app = FastAPI(title="Viral Reels News Image Extractor")
 
@@ -42,16 +42,16 @@ class MultiSceneRequest(BaseModel):
     article_url: str = ""
     news_image_url: str = ""
     scene1_text: str
-    scene1_prompt: str
+    scene1_prompt: str = ""
     scene1_image_url: str = ""
     scene2_text: str
-    scene2_prompt: str
+    scene2_prompt: str = ""
     scene2_image_url: str = ""
     scene3_text: str
-    scene3_prompt: str
+    scene3_prompt: str = ""
     scene3_image_url: str = ""
     scene4_text: str
-    scene4_prompt: str
+    scene4_prompt: str = ""
     scene4_image_url: str = ""
     voice: str = "th-TH-NiwatNeural"
     rate: str = "+5%"
@@ -82,7 +82,7 @@ def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
             return found_urls
 
         final_url = res.url or page_url
-        if "news.google.com" in final_url:
+        if "https://google.com" in final_url:
             return found_urls
 
         soup = BeautifulSoup(res.text, "html.parser")
@@ -132,20 +132,15 @@ def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
     return found_urls
 
 
-def extract_images_from_news(article_url: str) -> list:
-    """ตามลิงก์ข่าวไปยังเว็บต้นทาง และดึงรูปหลัก/รูปในเนื้อหาข่าว"""
-    return extract_images_from_page(article_url, max_images=4)
-
-
 def search_related_news_images(topic: str, max_images: int = 4) -> list:
-    """ค้นหาข่าวเดียวกันจากเว็บข่าวอื่นผ่าน Google News RSS แล้วดึงรูปหลัก"""
+    """ค้นหาข่าวเดียวกันจาก Bing News RSS (แกะลิงก์เว็บจริงได้ตรงๆ) เพื่อดึงรูปเพิ่ม"""
     extra_urls = []
     if not topic or max_images <= 0:
         return extra_urls
 
     try:
         query = quote_plus(topic.strip())
-        rss_url = f"https://news.google.com/rss/search?q={query}&hl=th&gl=TH&ceid=TH:th"
+        rss_url = f"https://bing.com{query}&format=rss"
         res = requests.get(rss_url, headers=BROWSER_HEADERS, timeout=10)
         if res.status_code != 200:
             return extra_urls
@@ -159,6 +154,11 @@ def search_related_news_images(topic: str, max_images: int = 4) -> list:
                 continue
 
             news_link = link_el.text.strip()
+            if "https://bing.com" in news_link:
+                qs = parse_qs(urlparse(news_link).query)
+                if "url" in qs and qs["url"]:
+                    news_link = qs["url"][0]
+
             page_imgs = extract_images_from_page(news_link, max_images=1)
             for img_url in page_imgs:
                 if img_url not in extra_urls:
@@ -189,9 +189,13 @@ def download_image_bytes(img_url: str, referer_url: str = "") -> bytes | None:
 
 
 def fit_blurred_vertical(
-    img: Image.Image, target_w: int = 720, target_h: int = 1280
+    img: Image.Image,
+    scene_idx: int = 1,
+    is_single_image: bool = False,
+    target_w: int = 720,
+    target_h: int = 1280,
 ) -> Image.Image:
-    """สร้างภาพแนวตั้ง target_w x target_h โดยใช้พื้นหลังเบลอและวางภาพเต็มสัดส่วนตรงกลาง"""
+    """สร้างภาพแนวตั้ง target_w x target_h พร้อมพื้นหลังเบลอ และสลับมุมครอปอัตโนมัติหากข่าวมีรูปเดียว"""
     base_rgb = img.convert("RGB")
 
     # 1. พื้นหลังแบบขยายเต็มเฟรม + เบลอ + ลดความสว่างเล็กน้อย
@@ -200,15 +204,25 @@ def fit_blurred_vertical(
         max(1, int(base_rgb.width * bg_ratio)),
         max(1, int(base_rgb.height * bg_ratio)),
     )
-    bg = base_rgb.resize(bg_size, Image.Resampling.LANCZOS)
+    bg = base_rgb.resize(bg_size, Image.Resampling.BILINEAR)
     bg_left = max(0, (bg.width - target_w) // 2)
     bg_top = max(0, (bg.height - target_h) // 2)
     bg = bg.crop((bg_left, bg_top, bg_left + target_w, bg_top + target_h))
     bg = bg.filter(ImageFilter.GaussianBlur(radius=28))
     bg = ImageEnhance.Brightness(bg).enhance(0.65)
 
-    # 2. ภาพข่าวหลักแบบรักษาสัดส่วนเดิมทั้งหมด (ไม่ครอปขอบ)
+    # 2. หากมีรูปเดียว ให้สลับมุมเจาะรายละเอียดในฉากที่ 2, 3, 4 เพื่อให้วิดีโอมีมิติไม่ซ้ำซาก
     fg = base_rgb.copy()
+    w, h = fg.size
+    if is_single_image and w > 300:
+        if scene_idx == 2:
+            fg = fg.crop((0, 0, int(w * 0.68), h))
+        elif scene_idx == 3:
+            fg = fg.crop((int(w * 0.32), 0, w, h))
+        elif scene_idx == 4:
+            fg = fg.crop((int(w * 0.15), int(h * 0.1), int(w * 0.85), int(h * 0.9)))
+
+    # 3. ย่อภาพข่าวหลักให้รักษาสัดส่วนเดิม (ไม่ตัดหัวบุคคลในข่าว)
     fg_ratio = min(target_w / fg.width, target_h / fg.height)
     fg_size = (
         max(1, int(fg.width * fg_ratio)),
@@ -216,7 +230,7 @@ def fit_blurred_vertical(
     )
     fg = fg.resize(fg_size, Image.Resampling.LANCZOS)
 
-    # 3. วางภาพหลักกึ่งกลางเฟรม
+    # 4. วางภาพหลักกึ่งกลางเฟรม
     paste_x = (target_w - fg.width) // 2
     paste_y = (target_h - fg.height) // 2
     bg.paste(fg, (paste_x, paste_y))
@@ -225,189 +239,60 @@ def fit_blurred_vertical(
 
 
 def save_and_fit_image(
-    candidate_urls: list, referer_url: str, fallback_prompt: str, output_path: str
+    candidate_urls: list,
+    referer_url: str,
+    fallback_prompt: str,
+    output_path: str,
+    scene_idx: int = 1,
+    is_single_image: bool = False,
 ):
     raw_path = output_path + "_raw"
     img_bytes = None
 
-    # 1. ลองโหลดจากลิสต์ URL รูปข่าวจริงตามลำดับก่อน
+    # 1. ลองโหลดจากลิสต์ URL รูปข่าวจริงตามลำดับก่อนเสมอ
     for url in candidate_urls:
         img_bytes = download_image_bytes(url, referer_url=referer_url)
         if img_bytes:
             break
 
-    # 2. สำรองด้วย Pixabay เฉพาะเมื่อโหลดรูปข่าวจริงไม่ได้เลย
+    # 2. สำรองด้วย Pixabay เฉพาะเมื่อโหลดรูปข่าวจริงไม่ได้เลยแม้แต่รูปเดียว
     if not img_bytes and PIXABAY_API_KEY:
         keywords = (fallback_prompt or "").strip() or "news media"
         try:
-            api_endpoint = "https://pixabay.com/api/"
+            api_endpoint = "https://pixabay.com" + "/api/"
             params = {
                 "key": PIXABAY_API_KEY,
                 "q": keywords,
                 "image_type": "photo",
                 "order": "popular",
+                "safesearch": "true",
                 "per_page": 3,
             }
             res = requests.get(api_endpoint, params=params, timeout=10)
             if res.status_code == 200 and res.json().get("hits"):
                 p_url = res.json()["hits"][0].get("webformatURL")
                 img_bytes = download_image_bytes(p_url)
+                is_single_image = False
         except Exception:
             pass
 
-    # 3. จัดวางภาพแบบพื้นหลังเบลอ + ภาพเต็มสัดส่วนตรงกลาง (720x1280)
     if img_bytes:
         try:
             with open(raw_path, "wb") as f:
                 f.write(img_bytes)
             with Image.open(raw_path) as img:
-                final_img = fit_blurred_vertical(img, target_w=720, target_h=1280)
-                final_img.save(output_path, "JPEG", quality=88)
-                return
+                final_img = fit_blurred_vertical(
+                    img,
+                    scene_idx=scene_idx,
+                    is_single_image=is_single_image,
+                )
+                final_img.save(output_path, "JPEG", quality=85)
+            return
         except Exception:
             pass
         finally:
             if os.path.exists(raw_path):
                 os.remove(raw_path)
 
-    # 4. ภาพพื้นหลังสำรองขั้นสุดท้าย
+    # 3. ภาพพื้นหลังกราเดียนต์สำรองขั้นสุดท้าย
     img = Image.new("RGB", (720, 1280), color=(18, 25, 45))
-    img.save(output_path, "JPEG", quality=80)
-    gc.collect()
-
-
-def build_zoompan_filter(scene_idx: int) -> str:
-    """สร้างเอฟเฟกต์เคลื่อนไหวต่างกันในแต่ละฉาก แม้ใช้รูปเดียวกัน"""
-    if scene_idx == 1:
-        return (
-            "zoompan=z='min(zoom+0.0008,1.08)':"
-            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            "d=1500:s=720x1280:fps=15"
-        )
-    if scene_idx == 2:
-        return (
-            "zoompan=z='if(lte(zoom,1.0),1.08,max(zoom-0.0008,1.0))':"
-            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            "d=1500:s=720x1280:fps=15"
-        )
-    if scene_idx == 3:
-        return (
-            "zoompan=z='1.05':"
-            "x='(iw-iw/zoom)*0.5 + ((iw-iw/zoom)*0.25)*sin(on/35)':"
-            "y='ih/2-(ih/zoom/2)':"
-            "d=1500:s=720x1280:fps=15"
-        )
-    return (
-        "zoompan=z='min(zoom+0.001,1.10)':"
-        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        "d=1500:s=720x1280:fps=15"
-    )
-
-
-def cleanup_dir(path: str):
-    if os.path.exists(path):
-        shutil.rmtree(path, ignore_errors=True)
-
-
-@app.get("/")
-def health_check():
-    return {"status": "ok", "service": "viral-reels-news-scraper"}
-
-
-@app.post("/v1/video/multiscene")
-async def create_multiscene_video(req: MultiSceneRequest, background_tasks: BackgroundTasks):
-    job_id = str(uuid.uuid4())
-    temp_dir = f"/tmp/{job_id}"
-    os.makedirs(temp_dir, exist_ok=True)
-
-    # 1. ดึงรูปจากลิงก์ข่าวต้นทางก่อน
-    scraped_images = extract_images_from_news(req.article_url)
-
-    # 2. หากรูปจากข่าวต้นทางมีไม่ถึง 4 รูป ให้ค้นหาข่าวเดียวกันจากเว็บอื่นมาเติม
-    if len(scraped_images) < 4:
-        extra_images = search_related_news_images(
-            req.topic, max_images=4 - len(scraped_images)
-        )
-        for img_u in extra_images:
-            if img_u not in scraped_images:
-                scraped_images.append(img_u)
-
-    scenes = [
-        (req.scene1_text, req.scene1_prompt, req.scene1_image_url),
-        (req.scene2_text, req.scene2_prompt, req.scene2_image_url),
-        (req.scene3_text, req.scene3_prompt, req.scene3_image_url),
-        (req.scene4_text, req.scene4_prompt, req.scene4_image_url),
-    ]
-
-    segment_files = []
-    try:
-        for idx, (text, prompt, scene_img_url) in enumerate(scenes, start=1):
-            if not text.strip():
-                continue
-
-            audio_path = os.path.join(temp_dir, f"scene_{idx}.mp3")
-            image_path = os.path.join(temp_dir, f"scene_{idx}.jpg")
-            seg_path = os.path.join(temp_dir, f"seg_{idx}.mp4")
-
-            ordered_candidates = []
-            for u in [
-                scene_img_url,
-                scraped_images[(idx - 1) % len(scraped_images)] if scraped_images else "",
-                req.news_image_url,
-                *scraped_images,
-            ]:
-                if u and u not in ordered_candidates:
-                    ordered_candidates.append(u)
-
-            await generate_tts(text, audio_path, req.voice, req.rate)
-            save_and_fit_image(ordered_candidates, req.article_url, prompt, image_path)
-
-            zp_filter = build_zoompan_filter(idx)
-            cmd = [
-                "ffmpeg", "-y", "-threads", "1",
-                "-i", image_path,
-                "-i", audio_path,
-                "-vf", zp_filter,
-                "-c:v", "libx264", "-preset", "ultrafast",
-                "-c:a", "aac", "-b:a", "96k",
-                "-pix_fmt", "yuv420p",
-                "-shortest",
-                seg_path,
-            ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            segment_files.append(seg_path)
-
-            if os.path.exists(image_path):
-                os.remove(image_path)
-            if os.path.exists(audio_path):
-                os.remove(audio_path)
-            gc.collect()
-
-        if not segment_files:
-            raise HTTPException(status_code=400, detail="No valid scenes provided")
-
-        concat_list_path = os.path.join(temp_dir, "list.txt")
-        with open(concat_list_path, "w") as f:
-            for seg in segment_files:
-                f.write(f"file '{seg}'\n")
-
-        output_video_path = os.path.join(temp_dir, "final_reels.mp4")
-        concat_cmd = [
-            "ffmpeg", "-y", "-threads", "1",
-            "-f", "concat", "-safe", "0", "-i", concat_list_path,
-            "-c", "copy",
-            output_video_path,
-        ]
-        subprocess.run(concat_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        background_tasks.add_task(cleanup_dir, temp_dir)
-
-        return FileResponse(
-            output_video_path,
-            media_type="video/mp4",
-            filename=f"reels_{job_id[:8]}.mp4",
-        )
-
-    except Exception as e:
-        cleanup_dir(temp_dir)
-        raise HTTPException(status_code=500, detail=str(e))
