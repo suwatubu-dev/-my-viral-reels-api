@@ -33,7 +33,7 @@ BLOCKED_KEYWORDS = [
     "logo", "icon", "avatar", "sprite", "badge", "button",
     "banner", "ads", "ad-", "pixel", "tracking", "1x1",
     "blank.gif", "related", "recommend", "popular", "trending",
-    "author", "credit",
+    "author", "credit", "https://fsanook.com", "https://fsanook.com"
 ]
 
 
@@ -70,7 +70,6 @@ def is_blocked_url(url: str) -> bool:
 
 
 def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
-    """ดึงรูปหลัก (og:image / twitter:image) และรูปในเนื้อหาจากหน้าข่าว"""
     found_urls = []
     if not page_url:
         return found_urls
@@ -87,7 +86,6 @@ def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
 
         soup = BeautifulSoup(res.text, "html.parser")
 
-        # 1. ดึงรูปปกหลัก / รูปโซเชียล
         for meta in soup.find_all("meta"):
             prop = (meta.get("property") or meta.get("name") or "").lower()
             if prop in ("og:image", "og:image:url", "twitter:image", "twitter:image:src"):
@@ -102,11 +100,9 @@ def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
                     if len(found_urls) >= max_images:
                         return found_urls
 
-        # ลบส่วนที่ไม่ใช่เนื้อหาหลักออกก่อนสแกน <img>
         for tag in soup(["script", "style", "footer", "aside", "nav"]):
             tag.decompose()
 
-        # 2. ดึงรูปในเนื้อหาข่าว (เน้นใน <article> หากมี)
         container = soup.find("article") or soup
         for img in container.find_all("img"):
             src = (
@@ -133,7 +129,6 @@ def extract_images_from_page(page_url: str, max_images: int = 4) -> list:
 
 
 def search_related_news_images(topic: str, max_images: int = 4) -> list:
-    """ค้นหาข่าวเดียวกันจาก Bing News RSS (แกะลิงก์เว็บจริงได้ตรงๆ) เพื่อดึงรูปเพิ่ม"""
     extra_urls = []
     if not topic or max_images <= 0:
         return extra_urls
@@ -195,10 +190,8 @@ def fit_blurred_vertical(
     target_w: int = 720,
     target_h: int = 1280,
 ) -> Image.Image:
-    """สร้างภาพแนวตั้ง target_w x target_h พร้อมพื้นหลังเบลอ และสลับมุมครอปอัตโนมัติหากข่าวมีรูปเดียว"""
     base_rgb = img.convert("RGB")
 
-    # 1. พื้นหลังแบบขยายเต็มเฟรม + เบลอ + ลดความสว่างเล็กน้อย
     bg_ratio = max(target_w / base_rgb.width, target_h / base_rgb.height)
     bg_size = (
         max(1, int(base_rgb.width * bg_ratio)),
@@ -211,7 +204,6 @@ def fit_blurred_vertical(
     bg = bg.filter(ImageFilter.GaussianBlur(radius=28))
     bg = ImageEnhance.Brightness(bg).enhance(0.65)
 
-    # 2. หากมีรูปเดียว ให้สลับมุมเจาะรายละเอียดในฉากที่ 2, 3, 4 เพื่อให้วิดีโอมีมิติไม่ซ้ำซาก
     fg = base_rgb.copy()
     w, h = fg.size
     if is_single_image and w > 300:
@@ -222,7 +214,6 @@ def fit_blurred_vertical(
         elif scene_idx == 4:
             fg = fg.crop((int(w * 0.15), int(h * 0.1), int(w * 0.85), int(h * 0.9)))
 
-    # 3. ย่อภาพข่าวหลักให้รักษาสัดส่วนเดิม (ไม่ตัดหัวบุคคลในข่าว)
     fg_ratio = min(target_w / fg.width, target_h / fg.height)
     fg_size = (
         max(1, int(fg.width * fg_ratio)),
@@ -230,7 +221,6 @@ def fit_blurred_vertical(
     )
     fg = fg.resize(fg_size, Image.Resampling.LANCZOS)
 
-    # 4. วางภาพหลักกึ่งกลางเฟรม
     paste_x = (target_w - fg.width) // 2
     paste_y = (target_h - fg.height) // 2
     bg.paste(fg, (paste_x, paste_y))
@@ -249,13 +239,11 @@ def save_and_fit_image(
     raw_path = output_path + "_raw"
     img_bytes = None
 
-    # 1. ลองโหลดจากลิสต์ URL รูปข่าวจริงตามลำดับก่อนเสมอ
     for url in candidate_urls:
         img_bytes = download_image_bytes(url, referer_url=referer_url)
         if img_bytes:
             break
 
-    # 2. สำรองด้วย Pixabay เฉพาะเมื่อโหลดรูปข่าวจริงไม่ได้เลยแม้แต่รูปเดียว
     if not img_bytes and PIXABAY_API_KEY:
         keywords = (fallback_prompt or "").strip() or "news media"
         try:
@@ -294,5 +282,33 @@ def save_and_fit_image(
             if os.path.exists(raw_path):
                 os.remove(raw_path)
 
-    # 3. ภาพพื้นหลังกราเดียนต์สำรองขั้นสุดท้าย
     img = Image.new("RGB", (720, 1280), color=(18, 25, 45))
+    draw = ImageDraw.Draw(img)
+    for y in range(0, 1280, 4):
+        r = int(18 + (y / 1280) * 30)
+        g = int(25 + (y / 1280) * 40)
+        b = int(45 + (y / 1280) * 75)
+        draw.rectangle([(0, y), (720, y + 4)], fill=(r, g, b))
+    img.save(output_path, "JPEG", quality=80)
+
+
+def cleanup_dir(path: str):
+    if os.path.exists(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "viral-reels-news-extractor-v5"}
+
+
+@app.post("/v1/video/multiscene")
+async def create_multiscene_video(req: MultiSceneRequest, background_tasks: BackgroundTasks):
+    job_id = str(uuid.uuid4())
+    temp_dir = f"/tmp/{job_id}"
+    os.makedirs(temp_dir, exist_ok=True)
+
+    pool_urls = []
+    for u in [
+        req.scene1_image_url,
+        req.scene2_image_url,
